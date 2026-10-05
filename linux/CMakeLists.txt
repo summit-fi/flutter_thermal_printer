@@ -12,10 +12,6 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
 pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
 
-# Find CUPS via find_library/find_path to avoid transitive pkg-config issues
-# (gnutls, avahi-client may not have .pc files on all systems).
-find_library(CUPS_LIBRARY NAMES cups REQUIRED)
-find_path(CUPS_INCLUDE_DIR NAMES cups/cups.h REQUIRED)
 find_library(BLUETOOTH_LIBRARY NAMES bluetooth REQUIRED)
 
 list(APPEND PLUGIN_SOURCES
@@ -36,12 +32,8 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
-target_include_directories(${PLUGIN_NAME} PRIVATE
-  ${CUPS_INCLUDE_DIR})
-
 target_link_libraries(${PLUGIN_NAME} PRIVATE
   flutter
   PkgConfig::GTK
-  ${CUPS_LIBRARY}
   ${BLUETOOTH_LIBRARY}
   PkgConfig::LIBUSB)

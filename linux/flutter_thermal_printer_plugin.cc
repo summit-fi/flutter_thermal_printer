@@ -3,7 +3,6 @@
 #include "flutter_thermal_printer_plugin.h"
 #include "include/flutter_thermal_printer/flutter_thermal_printer_plugin.h"
 
-#include <cups/cups.h>
 #include <bluetooth/bluetooth.h>
 #include <libusb-1.0/libusb.h>
 #include <bluetooth/rfcomm.h>
@@ -21,6 +20,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -57,157 +57,6 @@ static void flutter_thermal_printer_plugin_class_init(
 
 static void flutter_thermal_printer_plugin_init(
     FlutterThermalPrinterPlugin* self) {}
-
-// ---------------------------------------------------------------------------
-// CUPS helpers
-// ---------------------------------------------------------------------------
-
-// Returns an FlValue list of maps: [{name, vendorId, productId}, ...]
-// Uses the CUPS queue name as both `name` and `vendorId` so the Dart
-// side can identify the printer by address = vendorId = queue name.
-static FlValue* cups_get_printers_list() {
-  cups_dest_t* dests = nullptr;
-  const int num_dests = cupsGetDests(&dests);
-
-  FlValue* result = fl_value_new_list();
-
-  for (int i = 0; i < num_dests; i++) {
-    const char* queue_name = dests[i].name ? dests[i].name : "";
-
-    FlValue* device = fl_value_new_map();
-    fl_value_set_string_take(device, "name",
-                             fl_value_new_string(queue_name));
-    fl_value_set_string_take(device, "vendorId",
-                             fl_value_new_string(queue_name));
-    fl_value_set_string_take(device, "productId",
-                             fl_value_new_string("CUPS"));
-
-    fl_value_append_take(result, device);
-  }
-
-  cupsFreeDests(num_dests, dests);
-  return result;
-}
-
-// Returns true if a CUPS queue with the given name exists.
-static bool cups_printer_exists(const char* printer_name) {
-  if (!printer_name || printer_name[0] == '\0') return false;
-  cups_dest_t* dests = nullptr;
-  const int num_dests = cupsGetDests(&dests);
-  cups_dest_t* dest =
-      cupsGetDest(printer_name, nullptr, num_dests, dests);
-  const bool found = (dest != nullptr);
-  cupsFreeDests(num_dests, dests);
-  return found;
-}
-
-// Sends raw ESC/POS bytes using `lp -d <printer> -o raw <tmpfile>`.
-//
-// This mirrors the macOS implementation (tryPrintWithCups in Swift) and is
-// critical for correctness: using the CUPS C API with CUPS_FORMAT_RAW
-// ("application/octet-stream") still runs data through the printer driver
-// filter chain, which corrupts ESC/POS raster image (GS v 0) commands.
-// `lp -o raw` maps to "application/vnd.cups-raw" internally, which bypasses
-// ALL driver filters and delivers bytes unmodified to the printer.
-static bool lp_print_raw(const char* printer_name,
-                         const uint8_t* data,
-                         size_t data_len,
-                         TransportDeadline deadline) {
-  // Write data to a secure temp file.
-  char tmp_path[] = "/tmp/flutter_thermal_XXXXXX";
-  const int fd = mkstemp(tmp_path);
-  if (fd < 0) return false;
-
-  // Write all bytes, handling partial writes.
-  size_t written = 0;
-  while (written < data_len) {
-    const ssize_t n =
-        write(fd, data + written, data_len - written);
-    if (n <= 0) {
-      close(fd);
-      unlink(tmp_path);
-      return false;
-    }
-    written += static_cast<size_t>(n);
-  }
-  close(fd);
-
-  // Fork and exec `lp -d <printer> -o raw <file>`.
-  // Using execl avoids shell injection — printer_name is passed as a direct
-  // argument, never interpolated into a shell command string.
-  const pid_t pid = fork();
-  if (pid < 0) {
-    unlink(tmp_path);
-    return false;
-  }
-
-  if (pid == 0) {
-    // Child process: try standard lp locations.
-    execl("/usr/bin/lp", "lp",
-          "-d", printer_name, "-o", "raw", tmp_path,
-          static_cast<char*>(nullptr));
-    execl("/usr/local/bin/lp", "lp",
-          "-d", printer_name, "-o", "raw", tmp_path,
-          static_cast<char*>(nullptr));
-    _exit(EXIT_FAILURE);  // execl failed.
-  }
-
-  // Parent: wait for child to finish without blocking beyond the operation deadline.
-  int status = 0;
-  while (true) {
-    const pid_t wait_result = waitpid(pid, &status, WNOHANG);
-    if (wait_result == pid) break;
-    if (wait_result < 0) {
-      unlink(tmp_path);
-      return false;
-    }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      kill(pid, SIGTERM);
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      if (waitpid(pid, &status, WNOHANG) == 0) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-      }
-      unlink(tmp_path);
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  unlink(tmp_path);
-
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-// Fallback: CUPS C API with CUPS_FORMAT_RAW.
-// Used only when lp_print_raw fails (e.g. lp binary not found).
-// NOTE: this may be filtered by the printer driver on some setups.
-static bool cups_print_raw(const char* printer_name,
-                           const uint8_t* data,
-                           size_t data_len) {
-  if (!printer_name || printer_name[0] == '\0' || !data || data_len == 0) {
-    return false;
-  }
-
-  // CUPS_HTTP_DEFAULT (NULL) connects to the local CUPS daemon.
-  const int job_id = cupsCreateJob(CUPS_HTTP_DEFAULT, printer_name,
-                                   "ESC/POS Print", 0, nullptr);
-  if (job_id <= 0) {
-    return false;
-  }
-
-  const http_status_t status =
-      cupsStartDocument(CUPS_HTTP_DEFAULT, printer_name, job_id,
-                        "receipt.bin", CUPS_FORMAT_RAW, 1 /* last doc */);
-
-  if (status != HTTP_STATUS_CONTINUE) {
-    return false;
-  }
-
-  cupsWriteRequestData(CUPS_HTTP_DEFAULT,
-                       reinterpret_cast<const char*>(data), data_len);
-  cupsFinishDocument(CUPS_HTTP_DEFAULT, printer_name);
-  return true;
-}
 
 // ---------------------------------------------------------------------------
 // Utility: extract a string value from an FlValue map by key.
@@ -249,10 +98,6 @@ static void bluetooth_log(const std::string& message) {
 
 static void usb_log(const std::string& message) {
   g_message("[FlutterThermalPrinterNative] platform=linux transport=usb %s", message.c_str());
-}
-
-static void cups_log(const std::string& message) {
-  g_message("[FlutterThermalPrinterNative] platform=linux transport=cups %s", message.c_str());
 }
 
 static int remainingTransferTimeout(TransportDeadline deadline) {
@@ -369,6 +214,73 @@ static bool find_printer_endpoint(
   }
   libusb_free_config_descriptor(config);
   return found;
+}
+
+static std::string libusb_device_string(
+    libusb_device* device,
+    uint8_t descriptor_index) {
+  if (descriptor_index == 0) return {};
+  libusb_device_handle* handle = nullptr;
+  libusb_device_descriptor descriptor{};
+  if (libusb_get_device_descriptor(device, &descriptor) != 0 ||
+      libusb_open(device, &handle) != 0 || handle == nullptr) {
+    return {};
+  }
+  unsigned char buffer[256]{};
+  const int length = libusb_get_string_descriptor_ascii(
+      handle, descriptor_index, buffer, sizeof(buffer));
+  libusb_close(handle);
+  return length > 0 ? std::string(reinterpret_cast<char*>(buffer), length)
+                   : std::string();
+}
+
+static FlValue* libusb_get_printers_list() {
+  FlValue* result = fl_value_new_list();
+  libusb_context* context = nullptr;
+  if (libusb_init(&context) != 0 || context == nullptr) return result;
+
+  libusb_device** devices = nullptr;
+  const ssize_t count = libusb_get_device_list(context, &devices);
+  for (ssize_t index = 0; index < count; ++index) {
+    auto* device = devices[index];
+    libusb_device_descriptor descriptor{};
+    if (libusb_get_device_descriptor(device, &descriptor) != 0) continue;
+
+    int interface_number = -1;
+    uint8_t endpoint_address = 0;
+    if (!find_printer_endpoint(device, &interface_number, &endpoint_address)) continue;
+
+    const auto serial = libusb_device_serial(device, descriptor);
+    char address[128]{};
+    if (!serial.empty()) {
+      snprintf(address, sizeof(address), "libusb:serial:%04x:%04x:%s",
+               descriptor.idVendor, descriptor.idProduct, serial.c_str());
+    } else {
+      snprintf(address, sizeof(address), "libusb:port:%u:%u:%d:%u",
+               libusb_get_bus_number(device), libusb_get_device_address(device),
+               interface_number, endpoint_address);
+    }
+
+    const auto product = libusb_device_string(device, descriptor.iProduct);
+    const auto manufacturer = libusb_device_string(device, descriptor.iManufacturer);
+    const auto name = product.empty()
+        ? (manufacturer.empty() ? "USB printer" : manufacturer)
+        : product;
+    FlValue* printer = fl_value_new_map();
+    fl_value_set_string_take(printer, "name", fl_value_new_string(name.c_str()));
+    fl_value_set_string_take(
+        printer, "vendorId",
+        fl_value_new_string(std::to_string(descriptor.idVendor).c_str()));
+    fl_value_set_string_take(
+        printer, "productId",
+        fl_value_new_string(std::to_string(descriptor.idProduct).c_str()));
+    fl_value_set_string_take(printer, "address", fl_value_new_string(address));
+    fl_value_append_take(result, printer);
+  }
+
+  if (count >= 0) libusb_free_device_list(devices, 1);
+  libusb_exit(context);
+  return result;
 }
 
 static bool libusb_transfer_data(
@@ -913,58 +825,6 @@ static void start_usb_operation(UsbOperation* operation) {
   g_thread_unref(thread);
 }
 
-struct CupsPrintOperation {
-  FlMethodCall* method_call;
-  std::string printer_name;
-  std::vector<uint8_t> bytes;
-  uint64_t operation_id;
-  bool success = false;
-};
-
-static std::atomic<uint64_t> next_cups_operation_id{0};
-
-static gboolean complete_cups_print_operation(gpointer user_data) {
-  auto* operation = static_cast<CupsPrintOperation*>(user_data);
-  g_autoptr(FlMethodResponse) response = nullptr;
-  if (!operation->success) {
-    response = FL_METHOD_RESPONSE(fl_method_error_response_new(
-        "PRINT_ERROR", "Failed to submit CUPS print job", nullptr));
-  } else {
-    g_autoptr(FlValue) result = fl_value_new_bool(TRUE);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
-  }
-  fl_method_call_respond(operation->method_call, response, nullptr);
-  g_object_unref(operation->method_call);
-  delete operation;
-  return G_SOURCE_REMOVE;
-}
-
-static gpointer run_cups_print_operation(gpointer user_data) {
-  auto* operation = static_cast<CupsPrintOperation*>(user_data);
-  const auto started_at = std::chrono::steady_clock::now();
-  const auto deadline = started_at + kTransportTimeout;
-  cups_log("operation.started id=" + std::to_string(operation->operation_id) +
-          " printer=" + operation->printer_name);
-  operation->success = lp_print_raw(
-      operation->printer_name.c_str(), operation->bytes.data(), operation->bytes.size(), deadline);
-  if (!operation->success && std::chrono::steady_clock::now() < deadline) {
-    operation->success = cups_print_raw(
-        operation->printer_name.c_str(), operation->bytes.data(), operation->bytes.size());
-  }
-  const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - started_at).count();
-  cups_log("operation.completed id=" + std::to_string(operation->operation_id) +
-          " success=" + std::to_string(operation->success) +
-          " durationMs=" + std::to_string(duration));
-  g_main_context_invoke(nullptr, complete_cups_print_operation, operation);
-  return nullptr;
-}
-
-static void start_cups_print_operation(CupsPrintOperation* operation) {
-  GThread* thread = g_thread_new("thermal-cups-print", run_cups_print_operation, operation);
-  g_thread_unref(thread);
-}
-
 // ---------------------------------------------------------------------------
 // Method call handler
 // ---------------------------------------------------------------------------
@@ -983,15 +843,14 @@ static void method_call_cb(FlMethodChannel* channel,
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 
   // ── getUsbDevicesList ─────────────────────────────────────────────────────
-  // Lists all CUPS printer queues (USB, network, etc.).
+  // Lists physically present USB printer interfaces.
   } else if (strcmp(method, "getUsbDevicesList") == 0) {
-    g_autoptr(FlValue) result = cups_get_printers_list();
+    g_autoptr(FlValue) result = libusb_get_printers_list();
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 
   // ── connect ───────────────────────────────────────────────────────────────
   // For a direct Bluetooth Classic printer, this verifies that the paired
-  // device exposes SPP/RFCOMM and accepts a socket connection. CUPS queues
-  // remain the fallback for all other desktop printers.
+  // device exposes SPP/RFCOMM and accepts a socket connection.
   } else if (strcmp(method, "connect") == 0) {
     const std::string connection_type = map_get_string(args, "connectionType");
     if (connection_type == "BLUETOOTH_CLASSIC") {
@@ -1030,19 +889,17 @@ static void method_call_cb(FlMethodChannel* channel,
       start_usb_operation(operation);
       return;
     }
-    const std::string name = map_get_string(args, "name");
-    const bool found = cups_printer_exists(name.c_str());
-    g_autoptr(FlValue) result = fl_value_new_bool(found ? TRUE : FALSE);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "DEVICE_UNAVAILABLE", "Unsupported Linux printer address", nullptr));
 
   // ── disconnect ────────────────────────────────────────────────────────────
-  // CUPS is stateless — no explicit disconnection needed.
+  // USB handles are opened and closed per operation.
   } else if (strcmp(method, "disconnect") == 0) {
     g_autoptr(FlValue) result = fl_value_new_bool(TRUE);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
 
   // ── isConnected ───────────────────────────────────────────────────────────
-  // Returns true if the CUPS queue still exists and is accepting jobs.
+  // Returns true only after probing the real transport.
   } else if (strcmp(method, "isConnected") == 0) {
     const std::string connection_type = map_get_string(args, "connectionType");
     if (connection_type == "BLUETOOTH_CLASSIC") {
@@ -1083,17 +940,11 @@ static void method_call_cb(FlMethodChannel* channel,
       start_usb_operation(operation);
       return;
     }
-    // The Dart layer sends vendorId = CUPS queue name (set in getUsbDevicesList).
-    std::string printer_name = map_get_string(args, "vendorId");
-    if (printer_name.empty()) {
-      printer_name = map_get_string(args, "name");
-    }
-    const bool found = cups_printer_exists(printer_name.c_str());
-    g_autoptr(FlValue) result = fl_value_new_bool(found ? TRUE : FALSE);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+        "DEVICE_UNAVAILABLE", "Unsupported Linux printer address", nullptr));
 
   // ── printText ─────────────────────────────────────────────────────────────
-  // Sends raw ESC/POS bytes to the CUPS queue as a RAW print job.
+  // Sends raw ESC/POS bytes through the selected native transport.
   } else if (strcmp(method, "printText") == 0) {
     if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
       response = FL_METHOD_RESPONSE(fl_method_error_response_new(
@@ -1145,64 +996,11 @@ static void method_call_cb(FlMethodChannel* channel,
         }
         fl_method_call_respond(method_call, response, nullptr);
         return;
-      } else if (printer_name.empty()) {
-        printer_name = map_get_string(args, "vendorId");
-      }
-      if (printer_name.empty()) {
-        printer_name = map_get_string(args, "path");
-      }
-
-      if (printer_name.empty()) {
-        response = FL_METHOD_RESPONSE(fl_method_error_response_new(
-            "INVALID_ARGS", "Printer name not provided", nullptr));
       } else {
-        FlValue* data_val = fl_value_lookup_string(args, "data");
-        if (!data_val) {
-          response = FL_METHOD_RESPONSE(fl_method_error_response_new(
-              "INVALID_ARGS", "No data provided", nullptr));
-        } else {
-          // Build byte buffer — handle both List<int> and Uint8List.
-          std::vector<uint8_t> data_bytes;
-          const FlValueType data_type = fl_value_get_type(data_val);
-
-          if (data_type == FL_VALUE_TYPE_UINT8_LIST) {
-            const size_t len = fl_value_get_length(data_val);
-            const uint8_t* raw = fl_value_get_uint8_list(data_val);
-            data_bytes.assign(raw, raw + len);
-
-          } else if (data_type == FL_VALUE_TYPE_LIST) {
-            const size_t len = fl_value_get_length(data_val);
-            data_bytes.resize(len);
-            for (size_t i = 0; i < len; i++) {
-              FlValue* byte_val = fl_value_get_list_value(data_val, i);
-              data_bytes[i] =
-                  static_cast<uint8_t>(fl_value_get_int(byte_val));
-            }
-
-          } else if (data_type == FL_VALUE_TYPE_INT32_LIST) {
-            const size_t len = fl_value_get_length(data_val);
-            const int32_t* raw = fl_value_get_int32_list(data_val);
-            data_bytes.resize(len);
-            for (size_t i = 0; i < len; i++) {
-              data_bytes[i] = static_cast<uint8_t>(raw[i]);
-            }
-          }
-
-          if (data_bytes.empty()) {
-            response = FL_METHOD_RESPONSE(fl_method_error_response_new(
-                "INVALID_ARGS", "Data is empty or unsupported type",
-                nullptr));
-          } else {
-            auto* operation = new CupsPrintOperation{
-                FL_METHOD_CALL(g_object_ref(method_call)),
-                printer_name,
-                data_bytes,
-                ++next_cups_operation_id,
-            };
-            start_cups_print_operation(operation);
-            return;
-          }
-        }
+        response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+            "DEVICE_UNAVAILABLE", "Unsupported Linux printer address", nullptr));
+        fl_method_call_respond(method_call, response, nullptr);
+        return;
       }
     }
 

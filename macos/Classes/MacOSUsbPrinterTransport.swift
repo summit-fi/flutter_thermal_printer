@@ -9,6 +9,50 @@ private enum MacOSUsbTransportTimeouts {
 }
 
 final class MacOSUsbPrinterTransport {
+  func discover() -> [[String: Any]] {
+    guard let matching = IOServiceMatching(kIOUSBDeviceClassName) else { return [] }
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMasterPortDefault, matching, &iterator) == KERN_SUCCESS else {
+      return []
+    }
+    defer { IOObjectRelease(iterator) }
+
+    var devices: [[String: Any]] = []
+    var service = IOIteratorNext(iterator)
+    while service != 0 {
+      defer {
+        IOObjectRelease(service)
+        service = IOIteratorNext(iterator)
+      }
+
+      guard let properties = properties(for: service),
+            let locationNumber = properties[kUSBDevicePropertyLocationID as String] as? NSNumber,
+            let vendorNumber = properties[kUSBVendorID as String] as? NSNumber,
+            let productNumber = properties[kUSBProductID as String] as? NSNumber
+      else {
+        continue
+      }
+
+      let locationId = UInt32(locationNumber.uint64Value)
+      let address = "usb:" + String(format: "%08X", locationId)
+      guard canOpen(address: address) else { continue }
+
+      let productName = properties[kUSBHostDevicePropertyProductString as String] as? String
+      let vendorName = properties[kUSBVendorString as String] as? String
+      devices.append([
+        "id": UInt64(locationId),
+        "vendorId": vendorNumber.uint16Value,
+        "productId": productNumber.uint16Value,
+        "name": productName ?? vendorName ?? "USB printer",
+        "locationId": locationId,
+        "address": address,
+        "vendorName": vendorName as Any,
+        "serialNr": properties[kUSBSerialNumberString as String] as Any,
+      ])
+    }
+    return devices
+  }
+
   func canOpen(address: String) -> Bool {
     perform(address: address, data: nil)
   }
@@ -63,14 +107,25 @@ final class MacOSUsbPrinterTransport {
   }
 
   private func deviceLocationId(_ service: io_service_t) -> UInt32? {
-    var properties: Unmanaged<CFMutableDictionary>?
-    guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-          let dictionary = properties?.takeRetainedValue() as? [String: Any],
+    guard let dictionary = properties(for: service),
           let number = dictionary[kUSBDevicePropertyLocationID as String] as? NSNumber
     else {
       return nil
     }
     return UInt32(exactly: number.uint64Value)
+  }
+
+  private func properties(for service: io_service_t) -> [String: Any]? {
+    var unmanagedProperties: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(
+      service,
+      &unmanagedProperties,
+      kCFAllocatorDefault,
+      0
+    ) == KERN_SUCCESS else {
+      return nil
+    }
+    return unmanagedProperties?.takeRetainedValue() as? [String: Any]
   }
 
   private func openDevice(service: io_service_t) -> OpenUsbDevice? {

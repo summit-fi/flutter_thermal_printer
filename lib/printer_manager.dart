@@ -7,8 +7,6 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:universal_ble/universal_ble.dart';
 
-import 'Windows/windows_platform.dart'
-    if (dart.library.html) 'Windows/windows_stub.dart';
 import 'flutter_thermal_printer_platform_interface.dart';
 import 'network/network_printer.dart';
 import 'utils/ble_config.dart';
@@ -16,9 +14,11 @@ import 'utils/printer.dart';
 import 'utils/printer_connection_event.dart';
 import 'utils/printer_operation_result.dart';
 
-/// Universal printer manager for all platforms
-/// Handles BLE and USB printer discovery and operations using universal_ble for all platforms
-/// Removes dependency on win_ble and creates a single manager for all platforms
+/// Universal printer manager for all platforms.
+///
+/// Handles BLE and platform-native USB operations. On Windows, physical USB
+/// discovery is owned by the printer-discovery package so this package never
+/// substitutes a logical system printer for a physical USB device.
 class PrinterManager {
   PrinterManager._privateConstructor();
 
@@ -116,7 +116,6 @@ class PrinterManager {
   Future<bool> connect(Printer device,
       {Duration? connectionStabilizationDelay}) async {
     if (device.connectionType == ConnectionType.USB) {
-      if (Platform.isWindows && !_usesWindowsUsbDevicePath(device)) return true;
       return FlutterThermalPrinterPlatform.instance.connect(device);
     } else if (device.connectionType == ConnectionType.BLUETOOTH_CLASSIC) {
       return FlutterThermalPrinterPlatform.instance.connect(device);
@@ -200,7 +199,6 @@ class PrinterManager {
   /// Check if a device is connected
   Future<bool> isConnected(Printer device) async {
     if (device.connectionType == ConnectionType.USB) {
-      if (Platform.isWindows && !_usesWindowsUsbDevicePath(device)) return true;
       return FlutterThermalPrinterPlatform.instance.isConnected(device);
     } else if (device.connectionType == ConnectionType.BLUETOOTH_CLASSIC) {
       return FlutterThermalPrinterPlatform.instance.isConnected(device);
@@ -272,35 +270,15 @@ class PrinterManager {
   Future<bool> printData(Printer printer, List<int> bytes,
       {bool longData = false, int? chunkSize}) async {
     if (printer.connectionType == ConnectionType.USB) {
-      if (Platform.isWindows) {
-        if (_usesWindowsUsbDevicePath(printer)) {
-          try {
-            return await FlutterThermalPrinterPlatform.instance.printText(
-              printer,
-              Uint8List.fromList(bytes),
-              path: printer.address,
-            );
-          } catch (error) {
-            log('FlutterThermalPrinter: Unable to write to Windows USB printer $error');
-            return false;
-          }
-        }
-
-        return using(
-          (alloc) => RawPrinter(printer.name!, alloc).printEscPosWin32(bytes),
+      try {
+        return await FlutterThermalPrinterPlatform.instance.printText(
+          printer,
+          Uint8List.fromList(bytes),
+          path: printer.address,
         );
-      } else {
-        // Non-Windows USB printing
-        try {
-          return await FlutterThermalPrinterPlatform.instance.printText(
-            printer,
-            Uint8List.fromList(bytes),
-            path: printer.address,
-          );
-        } catch (e) {
-          log('FlutterThermalPrinter: Unable to Print Data $e');
-          return false;
-        }
+      } catch (e) {
+        log('FlutterThermalPrinter: Unable to Print Data $e');
+        return false;
       }
     } else if (printer.connectionType == ConnectionType.BLUETOOTH_CLASSIC) {
       return FlutterThermalPrinterPlatform.instance
@@ -449,9 +427,6 @@ class PrinterManager {
         _ => 'DEVICE_UNAVAILABLE',
       };
 
-  bool _usesWindowsUsbDevicePath(Printer printer) =>
-      printer.address?.startsWith(r'\\?\') ?? false;
-
   Duration _remaining(
     Stopwatch stopwatch,
     Duration deadline, {
@@ -517,31 +492,11 @@ class PrinterManager {
   Future<void> _getUSBPrinters(Duration refreshDuration) async {
     try {
       if (Platform.isWindows) {
-        // Windows USB printer discovery using Win32 API
+        // Windows candidates come from printer-discovery with a physical
+        // device path. Logical system printers are not USB transports.
         await _usbSubscription?.cancel();
-        _usbSubscription =
-            Stream.periodic(refreshDuration, (x) => x).listen((event) async {
-          final devices = PrinterNames(PRINTER_ENUM_LOCAL);
-          final tempList = <Printer>[];
-
-          for (final printerName in devices.all()) {
-            final device = Printer(
-              vendorId: printerName,
-              productId: 'N/A',
-              name: printerName,
-              connectionType: ConnectionType.USB,
-              address: printerName,
-              isConnected: true,
-            );
-            tempList.add(device);
-          }
-
-          // Update devices list and stream
-          for (final printer in tempList) {
-            _updateOrAddPrinter(printer);
-          }
-          sortDevices();
-        });
+        _usbSubscription = null;
+        return;
       } else {
         // Non-Windows USB printer discovery
         final devices =
@@ -549,12 +504,13 @@ class PrinterManager {
 
         final usbPrinters = <Printer>[];
         for (final map in devices) {
+          final nativeAddress = map['address']?.toString();
           final printer = Printer(
             vendorId: map['vendorId'].toString(),
             productId: map['productId'].toString(),
             name: map['name'],
             connectionType: ConnectionType.USB,
-            address: map['vendorId'].toString(),
+            address: nativeAddress ?? map['vendorId'].toString(),
             isConnected: false,
           );
           final isConnected =
@@ -590,12 +546,13 @@ class PrinterManager {
 
             final usbPrinters = <Printer>[];
             for (final map in devices) {
+              final nativeAddress = map['address']?.toString();
               final printer = Printer(
                 vendorId: map['vendorId'].toString(),
                 productId: map['productId'].toString(),
                 name: map['name'],
                 connectionType: ConnectionType.USB,
-                address: map['vendorId'].toString(),
+                address: nativeAddress ?? map['vendorId'].toString(),
                 isConnected: false,
               );
               final isConnected = await FlutterThermalPrinterPlatform.instance
