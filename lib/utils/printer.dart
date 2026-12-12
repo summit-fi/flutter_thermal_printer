@@ -70,7 +70,9 @@ class Printer extends BleDevice {
   }
 
   /// Create a copy with updated fields
+  @override
   Printer copyWith({
+    String? deviceId,
     String? address,
     String? name,
     ConnectionType? connectionType,
@@ -79,7 +81,7 @@ class Printer extends BleDevice {
     String? productId,
   }) =>
       Printer(
-        address: address ?? this.address,
+        address: address ?? deviceId ?? this.address,
         name: name ?? this.name,
         connectionType: connectionType ?? this.connectionType,
         isConnected: isConnected ?? this.isConnected,
